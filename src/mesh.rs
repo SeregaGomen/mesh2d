@@ -1,0 +1,385 @@
+use std::collections::HashSet;
+use std::time::Duration;
+use indicatif::{ProgressBar, ProgressStyle};
+use crate::boundary::BoundaryData;
+use crate::util;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Point {
+    pub fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
+
+pub type Edge = (usize, usize);
+pub type Triangle = (usize, usize, usize);
+
+const MAX_ITER: usize = 100000;
+pub const TOLERANCE: f64 = 1e-9;
+
+
+
+pub struct Mesh {
+    h: f64,
+    f: fn(Point) -> f64,
+    front: Vec<Edge>,
+    pub pts: Vec<Point>,
+    pub bdry: Vec<Edge>,
+    pub tris: Vec<Triangle>,
+    pub adj: Vec<[Option<usize>; 3]>,
+}
+
+impl Mesh {
+    pub fn new(h: f64, f: fn(Point) -> f64) -> Self {
+        Self {
+            h,
+            f,
+            front: Vec::new(),
+            pts: Vec::new(),
+            bdry: Vec::new(),
+            tris: Vec::new(),
+            adj: Vec::new(),
+        }
+    }
+    pub fn create_boundary(&mut self, x0: Point, x1: Point, n: (usize, usize)) {
+        let dx = Point::new((x1.x - x0.x) / n.0 as f64, (x1.y - x0.y) / n.1 as f64);
+        let mut data = BoundaryData::new(self.f, x0, dx, n);
+        (self.pts, self.bdry) = data.create_boundary();
+    }
+    #[allow(dead_code)]
+    pub fn optimize_boundary(&mut self, factor: f64) {
+        let mut total_splits = 0;
+
+        let pb = ProgressBar::new_spinner();
+        pb.set_style(
+            ProgressStyle::with_template(
+                "{spinner:.cyan} [{elapsed_precise}] Optimize boundary - pass {pos} | {msg}",
+            )
+                .unwrap()
+                .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]),
+        );
+        pb.enable_steady_tick(Duration::from_millis(80));
+        pb.set_message(format!("Optimize boundary (segments: {})...", self.bdry.len()));
+
+        loop {
+            let mut splits_in_pass = 0;
+            for i in 0..self.bdry.len() {
+                splits_in_pass += self.split(i, factor);
+            }
+            if splits_in_pass == 0 {
+                break;
+            }
+            total_splits += splits_in_pass;
+            pb.inc(1);
+            pb.set_message(format!(
+                "split per pass: {splits_in_pass}, total segments: {}",
+                self.bdry.len()
+            ));
+        }
+
+        pb.finish_with_message(format!(
+            "Done: split segments — {total_splits}, length of the boundary — {}",
+            self.bdry.len()
+        ));
+    }
+
+    fn split(&mut self, index: usize, factor: f64) -> usize {
+        let segment = (self.pts[self.bdry[index].0], self.pts[self.bdry[index].1]);
+        let p = util::orthogonal(&segment, 2.0);
+        let mid = match util::bisection(self.f, &p, 50, TOLERANCE) {
+            Ok(m) => m,
+            Err(_) => util::center(&segment),
+        };
+        if util::distance(&segment, &mid) >= factor * util::length(&segment) {
+            self.pts.push(mid);
+            let old = self.bdry[index].1;
+            self.bdry[index].1 = self.pts.len() - 1;
+            self.bdry.push((self.pts.len() - 1, old));
+            return 1;
+        }
+        0
+    }
+
+    fn edge_coord(&self, edge_begin: usize, edge_end: usize) -> (Point, Point) {
+        (self.pts[edge_begin], self.pts[edge_end])
+    }
+
+    // Найкоротше ребро фронту
+    fn get_min_edge(&self, edges: &Vec<Edge>) -> (Edge, usize) {
+        let mut edge_index = 0;
+        let mut edge_len = f64::MAX;
+        for i in 0..edges.len() {
+            let len = util::length(&self.edge_coord(edges[i].0, edges[i].1));
+            if len < edge_len {
+                edge_len = len;
+                edge_index = i;
+            }
+        }
+        (edges[edge_index], edge_index)
+    }
+
+
+    // 'Ідеальна' точка для ребра
+    fn get_ideal_point(&self, edge: &Edge) -> (Point, Point, Point) {
+        let (a, b) = (self.pts[edge.0], self.pts[edge.1]);
+        let len = util::length(&(a, b));
+        let mid = Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+        let n = Point::new(-(b.y - a.y) / len, (b.x - a.x) / len);  // ліва нормаль
+        let hgt = 3.0_f64.sqrt() / 2.0 * self.h;
+        (Point::new(mid.x + n.x * hgt, mid.y + n.y * hgt), mid, n)
+    }
+
+    // Перевірка допустимості трикутника (a, b, c) відносно поточного фронту
+    fn valid(&self, edge: &Edge, c: &Point, i: Option<usize>) -> bool {
+        let a = self.pts[edge.0];
+        let b = self.pts[edge.1];
+        if util::cross(&a, &b, &c) < TOLERANCE {
+            return false;  // C має бути зліва від ab
+        }
+        // 1) жодна інша вершина фронту не лежить усередині/на сторонах
+        for e in &self.front {
+            for v in [e.0, e.1] {
+                if v == edge.0 || v == edge.1 || Some(v) == i {
+                    continue;
+                }
+                if util::in_closed_triangle(&self.pts[v], &a, &b, &c) {
+                    return false;
+                }
+            }
+        }
+        // 2) нові ребра (a, c), (c, b) не перетинають фронт, дублікатів немає
+        for e in &self.front {
+            let p = self.pts[e.0];
+            let q = self.pts[e.1];
+            if e.0 != edge.0 && e.1 != edge.0 && Some(e.0) != i && Some(e.1) != i {
+                if util::proper_cross(&a, &c, &p, &q) {
+                    return false;
+                }
+            }
+            if e.0 != edge.1 && e.1 != edge.1 && Some(e.0) != i && Some(e.1) != i {
+                if util::proper_cross(&c, &b, &p, &q) {
+                    return false;
+                }
+            }
+            if i != None && ((e.0 == edge.0 && Some(e.1) == i) || (Some(e.0) == i && e.1 == edge.1)) {
+                return false; // таке ж ребро з тим самим напрямом вже є
+            }
+        }
+        // 3) для нової точки — не надто близько до фронту
+        if i == None {
+            for e in &self.front {
+                if util::distance(&(self.pts[e.0], self.pts[e.1]), c) < 0.3 * self.h {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // Якщо протилежне ребро є у фронті — видаляємо його, інакше додаємо
+    fn toggle(&mut self, a: usize, b: usize) {
+        for i in 0..self.front.len() {
+            if self.front[i].0 == b && self.front[i].1 == a {
+                self.front.remove(i);
+                return;
+            }
+        }
+        self.front.push((a, b));
+    }
+
+    fn step(&mut self) -> Result<(), String> {
+        let hgt = 3.0_f64.sqrt() / 2.0 * self.h;
+        // Найкоротше ребро фронту
+        let (edge, edge_idx) = self.get_min_edge(&self.front);
+        let (ideal, mid, n) = self.get_ideal_point(&edge);
+
+        // Унікальні вершини фронту
+        let mut fv = HashSet::<usize>::new();
+        for e in &self.front {
+            fv.insert(e.0);
+            fv.insert(e.1);
+        }
+        let mut best_idx: Option<usize> = None;
+        let mut best_pt = Point::new(0.0, 0.0);
+        let mut best_score = -1.0;
+        // Кандидати: наявні вершини фронту поблизу ідеальної точки
+        for v in &fv {
+            if *v == edge.0 || *v == edge.1 {
+                continue;
+            }
+            if util::length(&(self.pts[*v], ideal)) > 1.5 * self.h {
+                continue;
+            }
+            if !self.valid(&edge, &self.pts[*v], Some(*v)) {
+                continue;
+            }
+            let s = util::quality(&self.pts[edge.0], &self.pts[edge.1], &self.pts[*v]) + 0.15;  // невеликий бонус наявним вузлам
+            if s > best_score {
+                best_score = s;
+                best_idx = Some(*v);
+                best_pt = self.pts[*v];
+            }
+        }
+        // Кандидат: нова точка
+        for k in [1.0, 0.8, 0.6] {
+            let p = Point::new(mid.x + n.x * hgt * k, mid.y + n.y * hgt * k);
+            if !self.valid(&edge, &p, None) {
+                continue;
+            }
+            let s = util::quality(&self.pts[edge.0], &self.pts[edge.1], &p);
+            if s > best_score {
+                best_score = s;
+                best_idx = None;
+                best_pt = p;
+            }
+            break;
+        }
+        // Запасний варіант: будь-яка вершина фронту
+        if best_score < 0.0 {
+            for v in fv {
+                if v == edge.0 || v == edge.1 {
+                    continue;
+                }
+                if !self.valid(&edge, &self.pts[v], Some(v)) {
+                    continue;
+                }
+                let s = util::quality(&self.pts[edge.0], &self.pts[edge.1], &self.pts[v]);
+                if s > best_score {
+                    best_score = s;
+                    best_idx = Some(v);
+                    best_pt = self.pts[v];
+                }
+            }
+        }
+        if best_score < 0.0 {
+            return Err("Failed to close the front edge".to_string());
+        }
+
+        let c = match best_idx {
+            Some(val) => val,
+            None => {
+                self.pts.push(best_pt);
+                self.pts.len() - 1
+            },
+        };
+        self.tris.push((edge.0, edge.1, c));
+        self.front.remove(edge_idx);
+        self.toggle(edge.0, c);
+        self.toggle(c, edge.1);
+
+        Ok(())
+    }
+    pub fn create_mesh(&mut self) -> Result<(), String> {
+        let mut iteration = 0;
+        let pb = ProgressBar::new_spinner();
+        pb.set_style(
+            ProgressStyle::with_template(
+                "{spinner:.cyan} [{elapsed_precise}] Triangulation - iter {pos} | {msg}",
+            )
+                .unwrap()
+                .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]),
+        );
+        pb.enable_steady_tick(Duration::from_millis(80));
+        self.front = self.bdry.clone();
+        while !self.front.is_empty() {
+            if iteration >= MAX_ITER {
+                pb.abandon_with_message(format!(
+                    "Stopped: iteration limit exceeded ({MAX_ITER}), the rest of the front: {}",
+                    self.front.len()
+                ));
+                return Err("Too many iterations".to_string());
+            }
+
+            if let Err(err) = self.step() {
+                pb.abandon_with_message(format!("Error at iteration {iteration}: {err}"));
+                return Err(err);
+            }
+
+            iteration += 1;
+            pb.inc(1);
+
+            if iteration % 50 == 0 || self.front.is_empty() {
+                pb.set_message(format!(
+                    "front: {}, triangles: {}",
+                    self.front.len(),
+                    self.tris.len()
+                ));
+            }
+        }
+        pb.finish_with_message(format!("Done: triangles - {}", self.tris.len()));
+        Ok(())
+    }
+    // Ідея: кожне ребро кожного трикутника записується як (min, max, трикутник, номер ребра).
+    // Після сортування однакові ребра стоять поруч: група з 1 елемента — гранична ребро,
+    // з 2 — спільне ребро двох сусідів, з 3 і більше — некоректна сітка.
+
+    pub fn create_neighbours(&mut self) -> Result<(), String> {
+        let n = self.tris.len();
+
+        let mut edges: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(3 * n);
+        for (t, tri) in self.tris.iter().enumerate() {
+            let (p, q) = (tri.0, tri.1);
+            edges.push((p.min(q), p.max(q), t, 0));
+            let (p, q) = (tri.1, tri.2);
+            edges.push((p.min(q), p.max(q), t, 1));
+            let (p, q) = (tri.2, tri.0);
+            edges.push((p.min(q), p.max(q), t, 2));
+        }
+        edges.sort_unstable();
+
+        let pb = ProgressBar::new_spinner();
+        pb.set_style(
+            ProgressStyle::with_template(
+                "{spinner:.cyan} [{elapsed_precise}] Find neighbours - iter {pos} | {msg}",
+            )
+                .unwrap()
+                .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]),
+        );
+        self.adj = vec![[None; 3]; n];
+        let mut i = 0;
+        while i < edges.len() {
+            let mut j = i + 1;
+            while j < edges.len() && edges[j].0 == edges[i].0 && edges[j].1 == edges[i].1 {
+                j += 1;
+            }
+            match j - i {
+                1 => {} // граничне ребро: сусіда немає
+                2 => {
+                    let (_, _, t1, k1) = edges[i];
+                    let (_, _, t2, k2) = edges[i + 1];
+                    self.adj[t1][k1] = Some(t2);
+                    self.adj[t2][k2] = Some(t1);
+                }
+                m => {
+                    return Err(format!("edge ({}, {}) belongs {} triangles", edges[i].0, edges[i].1, m));
+                }
+            }
+            i = j;
+            pb.inc(1);
+
+            if i % 50 == 0 {
+                pb.set_message(format!("edges: {}", i));
+            }
+        }
+        pb.finish_with_message(format!("Done: neighbours - {}", self.adj.len()));
+
+        // println!("{:?}", self.tris);
+        // println!();
+        // println!("{:?}", self.adj);
+        Ok(())
+    }
+}
+
+
+
+// https://x.com/cassandras95
+// https://x.com/misaauroraa
+// https://x.com/NextdoorJoanna
+// https://x.com/LaraSarda85
+// https://x.com/LunaBloomArt
