@@ -8,7 +8,7 @@ mod draw;
 mod boundary;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let h = 0.05; // 1.0;
+    let h = 0.1; // 1.0;
     let mut mesh = Mesh::new(h, r_fun);
     //let step = (5, 5);
     let step = (60, 60);
