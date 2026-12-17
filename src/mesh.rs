@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 use indicatif::{ProgressBar, ProgressStyle};
 use crate::boundary::BoundaryData;
+//use crate::draw::GifRecorder;
 use crate::util;
 
 #[derive(Debug, Clone, Copy)]
@@ -28,7 +29,7 @@ pub const TOLERANCE: f64 = 1e-9;
 pub struct Mesh {
     h: f64,
     f: fn(Point) -> f64,
-    front: Vec<Edge>,
+    pub front: Vec<Edge>,
     pub pts: Vec<Point>,
     pub bdry: Vec<Edge>,
     pub tris: Vec<Triangle>,
@@ -51,6 +52,7 @@ impl Mesh {
         let dx = Point::new((x1.x - x0.x) / n.0 as f64, (x1.y - x0.y) / n.1 as f64);
         let mut data = BoundaryData::new(self.f, x0, dx, n);
         (self.pts, self.bdry) = data.create_boundary();
+        self.remove_degenerate_boundary();
     }
     #[allow(dead_code)]
     pub fn optimize_boundary(&mut self, factor: f64) {
@@ -89,6 +91,109 @@ impl Mesh {
         ));
     }
 
+    /// Вилучає вироджені граничні сегменти (довжина < TOLERANCE) та зайві вузли.
+    /// Повертає кількість вилучених граничних сегментів.
+    pub fn remove_degenerate_boundary(&mut self) -> usize {
+        fn find(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+
+        let n = self.pts.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        let mut merged = false;
+
+        // 1. Зливаємо кінці вироджених граничних сегментів.
+        for &(a, b) in &self.bdry {
+            let (pa, pb) = (self.pts[a], self.pts[b]);
+            if (pa.x - pb.x).hypot(pa.y - pb.y) < TOLERANCE {
+                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                if ra != rb {
+                    // представником лишається вузол із меншим індексом
+                    parent[ra.max(rb)] = ra.min(rb);
+                    merged = true;
+                }
+            }
+        }
+        if !merged {
+            return 0;
+        }
+        let rep: Vec<usize> = (0..n).map(|i| find(&mut parent, i)).collect();
+
+        // 2. Перепризначаємо індекси в граничних ребрах і фронті,
+        //    відкидаємо ребра, що стали виродженими (a == b).
+        let old_bdry_len = self.bdry.len();
+        self.bdry = self
+            .bdry
+            .iter()
+            .map(|&(a, b)| (rep[a], rep[b]))
+            .filter(|&(a, b)| a != b)
+            .collect();
+        let removed = old_bdry_len - self.bdry.len();
+
+        self.front = self
+            .front
+            .iter()
+            .map(|&(a, b)| (rep[a], rep[b]))
+            .filter(|&(a, b)| a != b)
+            .collect();
+
+        // 3. Трикутники: перепризначаємо вузли, видаляємо вироджені,
+        //    оновлюємо індекси сусідів у adj.
+        let mut tri_map: Vec<Option<usize>> = vec![None; self.tris.len()];
+        let mut new_tris = Vec::with_capacity(self.tris.len());
+        let mut new_adj = Vec::with_capacity(self.adj.len());
+        for (t, &(a, b, c)) in self.tris.iter().enumerate() {
+            let (a, b, c) = (rep[a], rep[b], rep[c]);
+            if a == b || b == c || a == c {
+                continue;
+            }
+            tri_map[t] = Some(new_tris.len());
+            new_tris.push((a, b, c));
+            new_adj.push(self.adj[t]);
+        }
+        for nb in new_adj.iter_mut() {
+            for slot in nb.iter_mut() {
+                *slot = slot.and_then(|k| tri_map[k]);
+            }
+        }
+        self.tris = new_tris;
+        self.adj = new_adj;
+
+        // 4. Видаляємо невикористані вузли та ущільнюємо індекси.
+        let mut used = vec![false; n];
+        for &(a, b) in self.bdry.iter().chain(self.front.iter()) {
+            used[a] = true;
+            used[b] = true;
+        }
+        for &(a, b, c) in &self.tris {
+            used[a] = true;
+            used[b] = true;
+            used[c] = true;
+        }
+
+        let mut new_index = vec![usize::MAX; n];
+        let mut new_pts = Vec::with_capacity(n);
+        for i in 0..n {
+            if used[i] {
+                new_index[i] = new_pts.len();
+                new_pts.push(self.pts[i]);
+            }
+        }
+        self.pts = new_pts;
+
+        for e in self.bdry.iter_mut().chain(self.front.iter_mut()) {
+            *e = (new_index[e.0], new_index[e.1]);
+        }
+        for t in self.tris.iter_mut() {
+            *t = (new_index[t.0], new_index[t.1], new_index[t.2]);
+        }
+
+        removed
+    }
     fn split(&mut self, index: usize, factor: f64) -> usize {
         let segment = (self.pts[self.bdry[index].0], self.pts[self.bdry[index].1]);
         let p = util::orthogonal(&segment, 2.0);
@@ -123,6 +228,19 @@ impl Mesh {
         }
         (edges[edge_index], edge_index)
     }
+    #[allow(dead_code)]
+    fn get_max_edge(&self, edges: &Vec<Edge>) -> (Edge, usize) {
+        let mut edge_index = 0;
+        let mut edge_len = 0.0;
+        for i in 0..edges.len() {
+            let len = util::length(&self.edge_coord(edges[i].0, edges[i].1));
+            if len > edge_len {
+                edge_len = len;
+                edge_index = i;
+            }
+        }
+        (edges[edge_index], edge_index)
+    }
 
 
     // 'Ідеальна' точка для ребра
@@ -132,13 +250,13 @@ impl Mesh {
         let mid = Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
         let n = Point::new(-(b.y - a.y) / len, (b.x - a.x) / len);  // ліва нормаль
         let hgt = 3.0_f64.sqrt() / 2.0 * self.h;
+        //let hgt = 3.0_f64.sqrt() / 2.0 * len;
         (Point::new(mid.x + n.x * hgt, mid.y + n.y * hgt), mid, n)
     }
 
     // Перевірка допустимості трикутника (a, b, c) відносно поточного фронту
     fn valid(&self, edge: &Edge, c: &Point, i: Option<usize>) -> bool {
-        let a = self.pts[edge.0];
-        let b = self.pts[edge.1];
+        let(a, b)  = (self.pts[edge.0], self.pts[edge.1]);
         if util::cross(&a, &b, &c) < TOLERANCE {
             return false;  // C має бути зліва від ab
         }
@@ -197,7 +315,10 @@ impl Mesh {
         let hgt = 3.0_f64.sqrt() / 2.0 * self.h;
         // Найкоротше ребро фронту
         let (edge, edge_idx) = self.get_min_edge(&self.front);
+//        let (edge, edge_idx) = self.get_max_edge(&self.front);
         let (ideal, mid, n) = self.get_ideal_point(&edge);
+        // let len = util::length(&self.edge_coord(self.front[edge_idx].0, self.front[edge_idx].1));
+        // let hgt = 3.0_f64.sqrt() / 2.0 * len;
 
         // Унікальні вершини фронту
         let mut fv = HashSet::<usize>::new();
@@ -287,6 +408,14 @@ impl Mesh {
         );
         pb.enable_steady_tick(Duration::from_millis(80));
         self.front = self.bdry.clone();
+
+
+        //-------------
+        //let mut gif = GifRecorder::new("front.gif",800,800,20);
+        //gif.add_frame(self, false, false, false, true);
+        //-------------
+
+
         while !self.front.is_empty() {
             if iteration >= MAX_ITER {
                 pb.abandon_with_message(format!(
@@ -311,6 +440,9 @@ impl Mesh {
                     self.tris.len()
                 ));
             }
+            //---------------------------
+            //gif.add_frame(self, false, false, false, true);
+            //---------------------------
         }
         pb.finish_with_message(format!("Done: triangles - {}", self.tris.len()));
         Ok(())

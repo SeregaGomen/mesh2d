@@ -90,9 +90,9 @@ fn two_circles_with_hole(p: Point) -> f64 {
 
 // R-функция
 fn r_fun(p: Point) -> f64 {
-    half_moon(p)
+    //half_moon(p)
     //square(p)
     //ring(p)
     //flower(p)
-    //two_circles_with_hole(p)
+    two_circles_with_hole(p)
 }
