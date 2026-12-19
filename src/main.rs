@@ -8,16 +8,15 @@ mod draw;
 mod boundary;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let h = 0.1; // 1.0;
-    let mut mesh = Mesh::new(h, r_fun);
+    let optimize_factor = 0.025;
+    let mut mesh = Mesh::new(r_fun);
     //let step = (5, 5);
     let step = (60, 60);
 //    let step = (200, 200);
     let left_bot = Point::new(-4.5, -4.5);
     let right_top = Point::new(4.5, 4.5);
 
-    mesh.create_boundary(left_bot, right_top, step);
-    mesh.optimize_boundary(0.05);
+    mesh.create_boundary(left_bot, right_top, step, optimize_factor);
     mesh.create_mesh()?;
     mesh.create_neighbours()?;
 
@@ -90,9 +89,9 @@ fn two_circles_with_hole(p: Point) -> f64 {
 
 // R-функция
 fn r_fun(p: Point) -> f64 {
-    //half_moon(p)
+    half_moon(p)
     //square(p)
     //ring(p)
     //flower(p)
-    two_circles_with_hole(p)
+    //two_circles_with_hole(p)
 }
