@@ -28,6 +28,8 @@ pub const TOLERANCE: f64 = 1e-9;
 
 pub struct Mesh {
     h: f64,
+    factor: f64,
+    case: (Point, Point),
     f: fn(Point) -> f64,
     pub front: Vec<Edge>,
     pub pts: Vec<Point>,
@@ -37,9 +39,11 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    pub fn new(f: fn(Point) -> f64) -> Self {
+    pub fn new(f: fn(Point) -> f64, case: (Point, Point), factor: f64) -> Self {
         Self {
             h: 0.0,
+            factor,
+            case,
             f,
             front: Vec::new(),
             pts: Vec::new(),
@@ -48,41 +52,39 @@ impl Mesh {
             adj: Vec::new(),
         }
     }
-    pub fn create_boundary(&mut self, x0: Point, x1: Point, n: (usize, usize), optimize_factor: f64) {
+    pub fn create(&mut self) -> Result<(), String> {
+        self.create_boundary();
+        self.create_mesh()?;
+        self.create_neighbours()
+    }
+    pub fn create_boundary(&mut self) {
+        let n = (50, 50);
+        let (x0, x1) = (self.case.0, self.case.1);
         let dx = Point::new((x1.x - x0.x) / n.0 as f64, (x1.y - x0.y) / n.1 as f64);
         let mut data = BoundaryData::new(self.f, x0, dx, n);
         (self.pts, self.bdry) = data.create_boundary();
         self.remove_degenerate_boundary(0.1);
-        self.split_bdry_at_corners(optimize_factor);
-        //self.optimize_boundary(optimize_factor);
+        self.split_bdry_at_corners(self.factor);
+        self.optimize_boundary(self.factor);
 
 
-        let mut total_len= 0.0;
-        let mut min_len= f64::MAX;
-        let mut max_len= 0.0;
-        for edge in &self.bdry {
-            let len = util::length(&self.edge_coord(edge.0, edge.1));
-            total_len += len;
-            if len > max_len {
-                max_len = len;
-            }
-            if len < min_len {
-                min_len = len;
-            }
+        if !self.bdry.is_empty() {
+            let total_len: f64 = self
+                .bdry
+                .iter()
+                .map(|&(a, b)| {
+                    let (pa, pb) = (self.pts[a], self.pts[b]);
+                    (pb.x - pa.x).hypot(pb.y - pa.y)
+                })
+                .sum();
+            self.h = 0.5 * total_len / self.bdry.len() as f64;
         }
-        self.h = total_len / (self.bdry.len() as f64) / 2.0;
-//        self.h = (max_len + min_len) / 2.0;
     }
 
     /// Глибина границі вздовж нормалі до сегмента (a, b), проведеної з точки
     /// Q(s) = a + s*(b - a). Повертає (відстань, точка перетину з границею).
     /// Шукається найближчий корінь f вздовж ±нормалі на відстані до |b - a|.
-    fn boundary_depth(
-        f: fn(Point) -> f64,
-        a: Point,
-        b: Point,
-        s: f64,
-    ) -> Option<(f64, Point)> {
+    fn boundary_depth(f: fn(Point) -> f64, a: Point, b: Point, s: f64) -> Option<(f64, Point)> {
         const STEPS: usize = 32;
         let (dx, dy) = (b.x - a.x, b.y - a.y);
         let len = dx.hypot(dy);

@@ -7,7 +7,8 @@ pub fn center(segment: &(Point, Point)) -> Point {
 
 #[allow(dead_code)]
 pub fn length(segment: &(Point, Point)) -> f64 {
-    ((segment.1.x - segment.0.x).powi(2) + (segment.1.y - segment.0.y).powi(2)).sqrt()
+    (segment.1.x - segment.0.x).hypot(segment.1.y - segment.0.y)
+    //((segment.1.x - segment.0.x).powi(2) + (segment.1.y - segment.0.y).powi(2)).sqrt()
 }
 
 #[allow(dead_code)]
